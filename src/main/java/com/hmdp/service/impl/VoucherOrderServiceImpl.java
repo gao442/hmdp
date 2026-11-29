@@ -2,14 +2,14 @@ package com.hmdp.service.impl;
 
 import com.baomidou.mybatisplus.extension.service.impl.ServiceImpl;
 import com.hmdp.dto.Result;
-import com.hmdp.entity.SeckillVoucher;
 import com.hmdp.entity.VoucherOrder;
 import com.hmdp.mapper.VoucherOrderMapper;
 import com.hmdp.service.ISeckillVoucherService;
 import com.hmdp.service.IVoucherOrderService;
+import com.hmdp.service.IVoucherService;
 import com.hmdp.utils.RedisIdWorker;
-import com.hmdp.utils.SimpleRedisLock;
 import com.hmdp.utils.UserHolder;
+import jakarta.annotation.PostConstruct;
 import jakarta.annotation.Resource;
 import org.redisson.api.RLock;
 import org.redisson.api.RedissonClient;
@@ -20,10 +20,11 @@ import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
-import java.time.LocalDateTime;
-import java.util.Collection;
 import java.util.Collections;
-import java.util.List;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 /**
  * <p>
@@ -56,6 +57,54 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
         SECKILL_SCRIPT.setResultType(Long.class);
     }
 
+    private BlockingQueue<VoucherOrder> orderBlockingQueue = new ArrayBlockingQueue<>(1024*1024);
+
+    private static final ExecutorService SECKILL_ORDER_EXECUTOR = Executors.newSingleThreadExecutor();
+
+
+
+
+    @PostConstruct
+    private void init(){
+        SECKILL_ORDER_EXECUTOR.submit(new VoucherOrderHandler());
+    }
+
+    private class VoucherOrderHandler implements Runnable{
+        @Override
+        public void run() {
+            while (true){
+                //获取阻塞队列第一个元素，如果没有则一直等待直到元素出现
+                try {
+                    VoucherOrder voucherOrder = orderBlockingQueue.take();
+
+                    handleVoucherOrder(voucherOrder);
+                } catch (Exception e) {
+                    log.error("处理订单异常信息",e);
+                }
+            }
+        }
+    }
+    private IVoucherOrderService proxy;
+
+    private void handleVoucherOrder(VoucherOrder voucherOrder) {
+        Long userId = voucherOrder.getUserId();
+
+        RLock lock = redissonClient.getLock("lock:order:" + userId);
+
+        boolean flag = lock.tryLock();
+        if (!flag){
+            return;
+        }
+
+        try {
+            proxy.createVoucherOrderRedis(voucherOrder);
+        } finally {
+            lock.unlock();
+        }
+
+    }
+
+
     @Override
     public Result seckillVoucher(Long voucherId) {
         Long userId = UserHolder.getUser().getId();
@@ -74,8 +123,16 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
             }
         }
         Long orderId = redisIdWorker.nextId("order");
-        //TODO 加入阻塞队列
 
+        VoucherOrder voucherOrder = VoucherOrder.builder()
+                .id(orderId)
+                .voucherId(voucherId)
+                .userId(userId)
+                .build();
+
+        proxy = (IVoucherOrderService) AopContext.currentProxy();
+        //放进jvm阻塞队列
+        orderBlockingQueue.add(voucherOrder);
 
         return Result.ok(orderId);
 
@@ -194,4 +251,43 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
 
         return Result.ok(voucherOrderId);
     }
+
+    @Override
+    @Transactional
+    public void createVoucherOrderRedis(VoucherOrder voucherOrder) {
+        Long userId = voucherOrder.getUserId();
+
+        Long count = this.query()
+                .eq("user_id", userId)
+                .eq("voucher_id", voucherOrder.getVoucherId())
+                .count();
+        if (count>0){
+            return ;
+        }
+
+        boolean success = seckillVoucherService.update()
+                //mysql会强行加锁，保证一致性
+                .setSql("stock = stock - 1")
+                .eq("voucher_id", voucherOrder.getVoucherId())
+                .gt("stock",0)
+                .update();
+        if (!success) {
+            return ;
+        }
+
+        this.save(voucherOrder);
+    }
 }
+/*
+“单机下用 synchronized 锁用户 ID 常量池配合 Spring 代理事务能解决一人一单，
+但集群多 JVM 下会失效，所以需要基于 Redis 的分布式锁。
+ 最早我们用 SET NX EX 加锁防死锁，为了防业务超时误删别人的锁，
+ 在 value 里存了 UUID + 线程ID，
+ 并用 Lua 脚本把判断和删除做成原子操作。
+ 不过手写锁还有不可重入、不能重试、无法自动续期和主从丢锁四个问题
+ ，所以生产中直接换了 Redisson：它用 Hash + Lua 实现可重入
+ ，用 Pub/Sub + Semaphore 实现低开销的阻塞重试，
+ 在不指定 leaseTime 时靠 WatchDog 看门狗每 10 秒递归续期回 30 秒
+ ，极端强一致场景还可以用 MultiLock 联锁在多台独立节点上全员加锁，
+ 并配合数据库唯一索引做最终兜底。
+ */
