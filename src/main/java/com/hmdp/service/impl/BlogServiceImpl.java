@@ -1,5 +1,7 @@
 package com.hmdp.service.impl;
 
+import cn.hutool.core.bean.BeanUtil;
+import cn.hutool.core.util.StrUtil;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.baomidou.mybatisplus.extension.service.impl.ServiceImpl;
 import com.hmdp.dto.Result;
@@ -15,7 +17,11 @@ import jakarta.annotation.Resource;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Service;
 
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
+import java.util.Set;
+import java.util.stream.Collectors;
 
 /**
  * <p>
@@ -77,19 +83,15 @@ public class BlogServiceImpl extends ServiceImpl<BlogMapper, Blog> implements IB
         UserDTO currentUser = UserHolder.getUser();
         Long userId = currentUser.getId();
 
-        Boolean blogIsLike = stringRedisTemplate.opsForSet().isMember(BLOG_LIKE_PREFIX+id, String.valueOf(userId));
+        Double score = stringRedisTemplate.opsForZSet().score(BLOG_LIKE_PREFIX + id, String.valueOf(userId));
 
-        if (blogIsLike == null){
-            return Result.fail("笔记不存在");
-        }
-
-        if (blogIsLike){
+        if (score != null){
             boolean flag = this.update()
                     .setSql("liked = liked - 1")
                     .eq("id", id)
                     .update();
             if (flag){
-                stringRedisTemplate.opsForSet().
+                stringRedisTemplate.opsForZSet().
                         remove(BLOG_LIKE_PREFIX+id,String.valueOf(userId));
             }
         }else {
@@ -98,11 +100,37 @@ public class BlogServiceImpl extends ServiceImpl<BlogMapper, Blog> implements IB
                     .eq("id", id)
                     .update();
             if (flag){
-                stringRedisTemplate.opsForSet().
-                        add(BLOG_LIKE_PREFIX+id,String.valueOf(userId));
+                stringRedisTemplate.opsForZSet().
+                        add(BLOG_LIKE_PREFIX+id,String.valueOf(userId),System.currentTimeMillis());
             }
         }
         return Result.ok();
+    }
+
+    @Override
+    public Result likesBlog(Long id) {
+
+        if (id == null){
+            return Result.fail("笔记id不存在");
+        }
+
+        Set<String> range = stringRedisTemplate.opsForZSet().range(BLOG_LIKE_PREFIX + id, 0, 4);
+
+        if (range == null || range.isEmpty()) {
+            return Result.ok(Collections.emptyList());
+        }
+        // 1. 转成 Long 集合
+        List<Long> ids = range.stream().map(Long::valueOf).collect(Collectors.toList());
+        String idStr = StrUtil.join(",", ids);
+        // 2. 用 ORDER BY FIELD(id, 5, 1) 强制按 ZSet 顺序返回，只需 1 次 SQL！
+        List<UserDTO> userDTOs = userService.query()
+                .in("id", ids)
+                .last("ORDER BY FIELD(id," + idStr + ")")
+                .list()
+                .stream()
+                .map(user -> BeanUtil.copyProperties(user, UserDTO.class))
+                .toList();
+        return Result.ok(userDTOs);
     }
 
     private void queryBlogByUser(Blog blog) {
@@ -120,15 +148,14 @@ public class BlogServiceImpl extends ServiceImpl<BlogMapper, Blog> implements IB
             return false;
         }
         Long userId = currentUser.getId();
-        Boolean blogIsLike = stringRedisTemplate.
-                opsForSet().
-                isMember(BLOG_LIKE_PREFIX+id, String.valueOf(userId));
+        Double score = stringRedisTemplate.
+                opsForZSet().score(BLOG_LIKE_PREFIX + id, String.valueOf(userId));
 
-        if (blogIsLike == null){
+        if (score == null){
             return false;
         }
 
-        return blogIsLike;
+        return true;
     }
 
 }

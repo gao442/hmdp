@@ -68,4 +68,13 @@ public class BlogController {
     public Result queryBlog(@PathVariable("id") Long id){
         return blogService.queryBlog(id);
     }
+
+    @GetMapping("/likes/{id}")
+    public Result likesBlog(@PathVariable("id") Long id) {
+        // 修改点赞数量
+        return blogService.likesBlog(id);
+    }
+
+
+
 }
