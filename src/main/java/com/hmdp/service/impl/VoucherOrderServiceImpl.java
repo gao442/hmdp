@@ -1,12 +1,12 @@
 package com.hmdp.service.impl;
 
+import cn.hutool.core.bean.BeanUtil;
 import com.baomidou.mybatisplus.extension.service.impl.ServiceImpl;
 import com.hmdp.dto.Result;
 import com.hmdp.entity.VoucherOrder;
 import com.hmdp.mapper.VoucherOrderMapper;
 import com.hmdp.service.ISeckillVoucherService;
 import com.hmdp.service.IVoucherOrderService;
-import com.hmdp.service.IVoucherService;
 import com.hmdp.utils.RedisIdWorker;
 import com.hmdp.utils.UserHolder;
 import jakarta.annotation.PostConstruct;
@@ -15,14 +15,16 @@ import org.redisson.api.RLock;
 import org.redisson.api.RedissonClient;
 import org.springframework.aop.framework.AopContext;
 import org.springframework.core.io.ClassPathResource;
+import org.springframework.data.redis.connection.stream.*;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.time.Duration;
 import java.util.Collections;
-import java.util.concurrent.ArrayBlockingQueue;
-import java.util.concurrent.BlockingQueue;
+import java.util.List;
+import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -51,14 +53,19 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
 
     private static final DefaultRedisScript<Long> SECKILL_SCRIPT;
 
+    private IVoucherOrderService proxy;
+
     static {
         SECKILL_SCRIPT = new DefaultRedisScript<>();
         SECKILL_SCRIPT.setLocation(new ClassPathResource("seckill.lua"));
         SECKILL_SCRIPT.setResultType(Long.class);
     }
 
-    private BlockingQueue<VoucherOrder> orderBlockingQueue = new ArrayBlockingQueue<>(1024*1024);
+    //private BlockingQueue<VoucherOrder> orderBlockingQueue = new ArrayBlockingQueue<>(1024*1024);
 
+    //生产环境不推荐直接用 Executors.newSingleThreadExecutor()
+    //如果业务不断往里提交大量耗时任务，任务会无限堆积在无界队列里，最终引发 OOM（内存溢出）；
+    // 生产中推荐直接手动 new ThreadPoolExecutor(...) 并指定有界队列和拒绝策略
     private static final ExecutorService SECKILL_ORDER_EXECUTOR = Executors.newSingleThreadExecutor();
 
 
@@ -69,22 +76,104 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
         SECKILL_ORDER_EXECUTOR.submit(new VoucherOrderHandler());
     }
 
-    private class VoucherOrderHandler implements Runnable{
-        @Override
-        public void run() {
-            while (true){
-                //获取阻塞队列第一个元素，如果没有则一直等待直到元素出现
-                try {
-                    VoucherOrder voucherOrder = orderBlockingQueue.take();
+//    private class VoucherOrderHandler implements Runnable{
+//        @Override
+//        public void run() {
+//            while (true){
+//                //获取阻塞队列第一个元素，如果没有则一直等待直到元素出现
+//                try {
+//                    VoucherOrder voucherOrder = orderBlockingQueue.take();
+//
+//                    handleVoucherOrder(voucherOrder);
+//                } catch (Exception e) {
+//                    log.error("处理订单异常信息",e);
+//                }
+//            }
+//        }
+//    }
+private class VoucherOrderHandler implements Runnable {
+    @Override
+    public void run() {
+        while (true) {
+            //获取阻塞队列第一个元素，如果没有则一直等待直到元素出现
+            try {
 
-                    handleVoucherOrder(voucherOrder);
-                } catch (Exception e) {
-                    log.error("处理订单异常信息",e);
+                List<MapRecord<String, Object, Object>> records = stringRedisTemplate.opsForStream().read(
+                        Consumer.from("g1", "c1"),
+                        StreamReadOptions.empty().count(1).block(Duration.ofSeconds(2)),
+                        StreamOffset.create("stream.order", ReadOffset.lastConsumed())
+                );
+
+                //判断是否拿到了数据
+                if (records == null || records.isEmpty()) {
+                    continue;
+                }
+                //拿到后进行数据封装
+                MapRecord<String, Object, Object> record = records.get(0);
+                Map<Object, Object> map = record.getValue();
+                RecordId recordId = record.getId();
+                //写入数据库
+                VoucherOrder voucherOrder = BeanUtil.fillBeanWithMap(map, new VoucherOrder(), true);
+                handleVoucherOrder(voucherOrder);
+
+                //进行xack确认
+                stringRedisTemplate.opsForStream().acknowledge(
+                        "stream.order",
+                        "g1",
+                        recordId
+                );
+
+            } catch (Exception e) {
+                log.error("处理订单异常信息", e);
+                handlePendingList();
+            }
+
+        }
+    }
+
+    private void handlePendingList() {
+        while (true) {
+            //获取阻塞队列第一个元素，如果没有则一直等待直到元素出现
+            try {
+
+                List<MapRecord<String, Object, Object>> records = stringRedisTemplate.opsForStream().read(
+                        Consumer.from("g1", "c1"),
+                        StreamReadOptions.empty().count(1),
+                        StreamOffset.create("stream.order", ReadOffset.from("0"))
+                );
+
+                //判断是否拿到了数据
+                if (records == null || records.isEmpty()) {
+                    break;
+                }
+                //拿到后进行数据封装
+                MapRecord<String, Object, Object> record = records.get(0);
+                Map<Object, Object> map = record.getValue();
+                RecordId recordId = record.getId();
+                //写入数据库
+                VoucherOrder voucherOrder = BeanUtil.fillBeanWithMap(map, new VoucherOrder(), true);
+                handleVoucherOrder(voucherOrder);
+
+                //进行ack确认
+                stringRedisTemplate.opsForStream().acknowledge(
+                        "stream.order",
+                        "g1",
+                        recordId
+                );
+
+            } catch (Exception e) {
+                log.error("处理pendingList异常信息", e);
+                try {
+                    Thread.sleep(20);
+                } catch (InterruptedException ex) {
+                    Thread.currentThread().interrupt();
+                    break;
                 }
             }
         }
     }
-    private IVoucherOrderService proxy;
+}
+
 
     private void handleVoucherOrder(VoucherOrder voucherOrder) {
         Long userId = voucherOrder.getUserId();
@@ -92,7 +181,7 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
         RLock lock = redissonClient.getLock("lock:order:" + userId);
 
         boolean flag = lock.tryLock();
-        if (!flag){
+        if (!flag) {
             return;
         }
 
@@ -107,32 +196,54 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
 
     @Override
     public Result seckillVoucher(Long voucherId) {
+//        Long userId = UserHolder.getUser().getId();
+//
+//        Long flag = stringRedisTemplate.execute(
+//                SECKILL_SCRIPT,
+//                Collections.emptyList(),
+//                voucherId.toString(), userId.toString());
+//
+//        int ret = flag.intValue();
+//        if (ret != 0){
+//            if (ret == 1){
+//                return Result.fail("库存不足");
+//            }else {
+//                return Result.fail("重复下单");
+//            }
+//        }
+//        Long orderId = redisIdWorker.nextId("order");
+//
+//        VoucherOrder voucherOrder = VoucherOrder.builder()
+//                .id(orderId)
+//                .voucherId(voucherId)
+//                .userId(userId)
+//                .build();
+//
+//        proxy = (IVoucherOrderService) AopContext.currentProxy();
+//        //放进jvm阻塞队列
+//        orderBlockingQueue.add(voucherOrder);
+//
+//        return Result.ok(orderId);
         Long userId = UserHolder.getUser().getId();
+        proxy = (IVoucherOrderService) AopContext.currentProxy();
+        Long orderId = redisIdWorker.nextId("order");
 
         Long flag = stringRedisTemplate.execute(
                 SECKILL_SCRIPT,
                 Collections.emptyList(),
-                voucherId.toString(), userId.toString());
+                voucherId.toString(), userId.toString(), String.valueOf(orderId));
 
         int ret = flag.intValue();
-        if (ret != 0){
-            if (ret == 1){
+        if (ret != 0) {
+            if (ret == 1) {
                 return Result.fail("库存不足");
-            }else {
+            } else {
                 return Result.fail("重复下单");
             }
         }
-        Long orderId = redisIdWorker.nextId("order");
 
-        VoucherOrder voucherOrder = VoucherOrder.builder()
-                .id(orderId)
-                .voucherId(voucherId)
-                .userId(userId)
-                .build();
 
-        proxy = (IVoucherOrderService) AopContext.currentProxy();
-        //放进jvm阻塞队列
-        orderBlockingQueue.add(voucherOrder);
+
 
         return Result.ok(orderId);
 
@@ -187,18 +298,19 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
 //        /*
 //        利用jvm内部的锁监视器实现锁机制
 //         */
-//        synchronized (userId.toString().intern()) {
-//            //代理为什么是这个类型的对象
-//            /*
-//            Spring 造出来的这个代理对象 都一定会实现你的 IVoucherOrderService 接口
-//            兄弟不能强转成兄弟，只能转成共同的接口 IVoucherOrderService‘
-//
-//              所以自己内部直接 this 调自己时，相当于绕开了外面的动态代理对象
-//
-//             */
-//            IVoucherOrderService proxy = (IVoucherOrderService) AopContext.currentProxy();
-//            return proxy.createVoucherOrder(voucherId);
-//        }
+
+    /// /        synchronized (userId.toString().intern()) {
+    /// /            //代理为什么是这个类型的对象
+    /// /            /*
+    /// /            Spring 造出来的这个代理对象 都一定会实现你的 IVoucherOrderService 接口
+    /// /            兄弟不能强转成兄弟，只能转成共同的接口 IVoucherOrderService‘
+    /// /
+    /// /              所以自己内部直接 this 调自己时，相当于绕开了外面的动态代理对象
+    /// /
+    /// /             */
+    /// /            IVoucherOrderService proxy = (IVoucherOrderService) AopContext.currentProxy();
+    /// /            return proxy.createVoucherOrder(voucherId);
+    /// /        }
 //        /*
 //        proxy是外面的壳，获取proxy是为了从里面"跳出去"，再从壳的入口进来
 //
@@ -218,7 +330,6 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
 //            lock.unlock();
 //        }
 //    }
-
     @Transactional
     public Result createVoucherOrder(Long voucherId) {
 
@@ -228,7 +339,7 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
                 .eq("user_id", userId)
                 .eq("voucher_id", voucherId)
                 .count();
-        if (count>0){
+        if (count > 0) {
             return Result.fail("每个人只能抢一单");
         }
 
@@ -236,7 +347,7 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
                 //mysql会强行加锁，保证一致性
                 .setSql("stock = stock - 1")
                 .eq("voucher_id", voucherId)
-                .gt("stock",0)
+                .gt("stock", 0)
                 .update();
         if (!success) {
             return Result.fail("库存不足");
@@ -261,18 +372,18 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
                 .eq("user_id", userId)
                 .eq("voucher_id", voucherOrder.getVoucherId())
                 .count();
-        if (count>0){
-            return ;
+        if (count > 0) {
+            return;
         }
 
         boolean success = seckillVoucherService.update()
                 //mysql会强行加锁，保证一致性
                 .setSql("stock = stock - 1")
                 .eq("voucher_id", voucherOrder.getVoucherId())
-                .gt("stock",0)
+                .gt("stock", 0)
                 .update();
         if (!success) {
-            return ;
+            return;
         }
 
         this.save(voucherOrder);
