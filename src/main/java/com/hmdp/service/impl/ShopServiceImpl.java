@@ -1,5 +1,7 @@
 package com.hmdp.service.impl;
 
+import cn.hutool.core.util.StrUtil;
+import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.baomidou.mybatisplus.extension.service.impl.ServiceImpl;
 import com.hmdp.dto.Result;
 import com.hmdp.entity.Shop;
@@ -7,12 +9,23 @@ import com.hmdp.mapper.ShopMapper;
 import com.hmdp.service.IShopService;
 import com.hmdp.utils.CacheClient;
 import com.hmdp.utils.RedisConstants;
+import com.hmdp.utils.SystemConstants;
 import jakarta.annotation.Resource;
+import org.springframework.data.geo.Distance;
+import org.springframework.data.geo.GeoResult;
+import org.springframework.data.geo.GeoResults;
+import org.springframework.data.redis.connection.RedisGeoCommands;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.domain.geo.GeoReference;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.List;
 import java.util.concurrent.TimeUnit;
+import java.util.stream.Stream;
 
 /**
  * <p>
@@ -240,6 +253,61 @@ public class ShopServiceImpl extends ServiceImpl<ShopMapper, Shop> implements IS
             return;
         }
         cacheClient.setWithLogicalExpire(RedisConstants.CACHE_SHOP_KEY + id, shop, expireSeconds, TimeUnit.SECONDS);
+    }
+
+    @Override
+    public Result queryShopByType(Integer typeId, Integer current, Double x, Double y) {
+        if (x == null || y == null){
+            Page<Shop> page = query()
+                    .eq("type_id",typeId)
+                    .page(new Page<>(current, SystemConstants.DEFAULT_PAGE_SIZE));
+
+            return Result.ok(page.getRecords());
+        }
+        int from = (current-1)* SystemConstants.DEFAULT_PAGE_SIZE;
+        int end = current * SystemConstants.DEFAULT_PAGE_SIZE;
+
+        String key = "shop:geo:"+typeId;
+        GeoResults<RedisGeoCommands.GeoLocation<String>> search = stringRedisTemplate.opsForGeo()
+                .search(key,
+                        GeoReference.fromCoordinate(x, y),
+                        new Distance(5000),
+                        RedisGeoCommands.GeoSearchCommandArgs.newGeoSearchArgs().
+                                includeDistance().
+                                sortAscending().
+                                limit(end)
+                );
+        if (search == null) {
+            return Result.ok(Collections.emptyList());
+        }
+
+        List<GeoResult<RedisGeoCommands.GeoLocation<String>>> results = search.getContent();
+
+        if (results == null || results.size() <= from) {
+            return Result.ok(Collections.emptyList());
+        }
+        List<Long> shopIdList = new ArrayList<>();
+        HashMap<Long,Distance > shopDistanceMap = new HashMap<>();
+
+        results.stream()
+                .skip(from)
+                .forEach(result ->{
+                    Long shopId = Long.valueOf(result.getContent().getName());
+                    shopIdList.add(shopId);
+                    Distance distance = result.getDistance();
+                    shopDistanceMap.put(shopId,distance);
+        });
+
+        String shopIdStr = StrUtil.join(",", shopIdList);
+        List<Shop> shopList = this.lambdaQuery()
+                .in(Shop::getId, shopIdList)
+                .last("order by field(id," + shopIdStr + ")")
+                .list()
+                .stream()
+                .map(shop -> shop.setDistance(shopDistanceMap.get(shop.getId()).getValue()))
+                .toList();
+        return Result.ok(shopList);
+
     }
 //
 //

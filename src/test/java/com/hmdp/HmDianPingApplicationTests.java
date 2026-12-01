@@ -219,6 +219,7 @@ class HmDianPingApplicationTests {
             String key = "shop:geo:"+entry.getKey();
             List<Shop> shopListType = entry.getValue();
             //静态内部类（外部类.内部类）
+            //这个geo实际上是zset
             List<RedisGeoCommands.GeoLocation<String>> geoLocationList =new ArrayList<>();
 
             for (Shop shop : shopListType) {

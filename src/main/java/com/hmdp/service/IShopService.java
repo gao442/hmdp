@@ -22,4 +22,6 @@ public interface IShopService extends IService<Shop> {
      * 将商铺数据封装逻辑过期时间后写入 Redis（用于缓存预热与异步重建）
      */
     void saveShopToRedis(Long id, Long expireSeconds);
+
+    Result queryShopByType(Integer typeId, Integer current, Double x, Double y);
 }
