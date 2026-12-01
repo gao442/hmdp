@@ -4,6 +4,7 @@ import cn.hutool.core.bean.BeanUtil;
 import cn.hutool.core.bean.copier.CopyOptions;
 import cn.hutool.core.lang.UUID;
 import com.hmdp.dto.UserDTO;
+import com.hmdp.entity.Shop;
 import com.hmdp.entity.User;
 import com.hmdp.entity.Voucher;
 import com.hmdp.service.IShopService;
@@ -16,7 +17,10 @@ import jakarta.annotation.Resource;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.data.geo.Point;
+import org.springframework.data.redis.connection.RedisGeoCommands;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.domain.geo.GeoLocation;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -33,6 +37,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.stream.Collectors;
 
 @SpringBootTest
 class HmDianPingApplicationTests {
@@ -203,5 +208,24 @@ class HmDianPingApplicationTests {
         System.out.println("新秒杀券创建成功！voucherId=" + voucher.getId()
                 + ", redisKey=" + redisKey
                 + ", redisStock=" + redisStock);
+    }
+    @Test
+    void addShopGeo(){
+        List<Shop> shopList = shopService.list();
+        Map<Long, List<Shop>> listMap = shopList.stream().collect(Collectors.groupingBy(Shop::getTypeId));
+        Set<Map.Entry<Long, List<Shop>>> entries = listMap.entrySet();
+
+        for (Map.Entry<Long, List<Shop>> entry : entries) {
+            String key = "shop:geo:"+entry.getKey();
+            List<Shop> shopListType = entry.getValue();
+            //静态内部类（外部类.内部类）
+            List<RedisGeoCommands.GeoLocation<String>> geoLocationList =new ArrayList<>();
+
+            for (Shop shop : shopListType) {
+                RedisGeoCommands.GeoLocation<String> geoLocation = new RedisGeoCommands.GeoLocation<>(shop.getId().toString(),new Point(shop.getX(),shop.getY()));
+                geoLocationList.add(geoLocation);
+            }
+            stringRedisTemplate.opsForGeo().add(key,  geoLocationList);
+        }
     }
 }
