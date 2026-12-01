@@ -22,4 +22,8 @@ public interface IUserService extends IService<User> {
 
 
     void logout(String token);
+
+    Result sign();
+
+    Result signCount();
 }

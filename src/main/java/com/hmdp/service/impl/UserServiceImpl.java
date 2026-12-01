@@ -15,12 +15,17 @@ import com.hmdp.mapper.UserMapper;
 import com.hmdp.service.IUserService;
 import com.hmdp.utils.RedisConstants;
 import com.hmdp.utils.RegexUtils;
+import com.hmdp.utils.UserHolder;
 import jakarta.annotation.Resource;
 import jakarta.servlet.http.HttpSession;
+import org.springframework.data.redis.connection.BitFieldSubCommands;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Service;
 
+import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
@@ -162,6 +167,69 @@ public class UserServiceImpl extends ServiceImpl<UserMapper, User> implements IU
                 .build();
         save(user);
         return user;
+    }
+
+    /**
+     * 当天签到：基于 Redis BitMap 按 userId:yyyyMM 存储，offset 为 dayOfMonth - 1
+     */
+    @Override
+    public Result sign() {
+        // 1. 获取当前登录用户
+        UserDTO user = UserHolder.getUser();
+        if (user == null) {
+            return Result.fail("用户未登录");
+        }
+        Long userId = user.getId();
+        // 2. 获取当前日期，拼接 BitMap key（格式：sign:<userId>:yyyyMM）
+        LocalDateTime now = LocalDateTime.now();
+        String keySuffix = now.format(DateTimeFormatter.ofPattern(":yyyyMM"));
+        String key = RedisConstants.USER_SIGN_KEY + userId + keySuffix;
+        // 3. 获取今天是本月的第几天（BitMap 下标从 0 开始，需要减 1）
+        int dayOfMonth = now.getDayOfMonth();
+        // 4. 写入 Redis：SETBIT key offset 1
+        stringRedisTemplate.opsForValue().setBit(key, dayOfMonth - 1, true);
+        return Result.ok();
+    }
+
+    /**
+     * 统计本月截止今天为止的连续签到天数
+     */
+    @Override
+    public Result signCount() {
+        // 1. 获取当前登录用户
+        UserDTO user = UserHolder.getUser();
+        if (user == null) {
+            return Result.fail("用户未登录");
+        }
+        Long userId = user.getId();
+        // 2. 拼接当月签到 BitMap key
+        LocalDateTime now = LocalDateTime.now();
+        String keySuffix = now.format(DateTimeFormatter.ofPattern(":yyyyMM"));
+        String key = RedisConstants.USER_SIGN_KEY + userId + keySuffix;
+        int dayOfMonth = now.getDayOfMonth();
+        // 3. 获取本月截止今天为止的所有签到记录（BITFIELD key GET u<dayOfMonth> 0），返回一个十进制数
+        List<Long> result = stringRedisTemplate.opsForValue().bitField(
+                key,
+                BitFieldSubCommands.create()
+                        .get(BitFieldSubCommands.BitFieldType.unsigned(dayOfMonth))
+                        .valueAt(0)
+        );
+        if (result == null || result.isEmpty()) {
+            return Result.ok(0);
+        }
+        Long num = result.get(0);
+        if (num == null || num == 0L) {
+            return Result.ok(0);
+        }
+        // 4. 从低位（今天）往高位逐位检查，遇到第一个 0 就结束
+        int count = 0;
+        while ((num & 1) != 0) {
+            // 最后一位是 1，连续签到天数 +1
+            count++;
+            // 无符号右移 1 位，把昨天的记录移到最后一位继续判断
+            num >>>= 1;
+        }
+        return Result.ok(count);
     }
 
 
