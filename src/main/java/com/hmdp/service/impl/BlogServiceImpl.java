@@ -5,16 +5,21 @@ import cn.hutool.core.util.StrUtil;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.baomidou.mybatisplus.extension.service.impl.ServiceImpl;
 import com.hmdp.dto.Result;
+import com.hmdp.dto.ScrollResult;
 import com.hmdp.dto.UserDTO;
 import com.hmdp.entity.Blog;
+import com.hmdp.entity.Follow;
 import com.hmdp.entity.User;
 import com.hmdp.mapper.BlogMapper;
 import com.hmdp.service.IBlogService;
+import com.hmdp.service.IFollowService;
 import com.hmdp.service.IUserService;
+import com.hmdp.utils.RedisConstants;
 import com.hmdp.utils.SystemConstants;
 import com.hmdp.utils.UserHolder;
 import jakarta.annotation.Resource;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.core.ZSetOperations;
 import org.springframework.stereotype.Service;
 
 import java.util.ArrayList;
@@ -39,6 +44,8 @@ public class BlogServiceImpl extends ServiceImpl<BlogMapper, Blog> implements IB
     @Resource
     private StringRedisTemplate stringRedisTemplate;
     private String BLOG_LIKE_PREFIX="blog:like:";
+    @Resource
+    private IFollowService followService;
 
 
     @Override
@@ -131,6 +138,88 @@ public class BlogServiceImpl extends ServiceImpl<BlogMapper, Blog> implements IB
                 .map(user -> BeanUtil.copyProperties(user, UserDTO.class))
                 .toList();
         return Result.ok(userDTOs);
+    }
+
+    @Override
+    public Result saveBlog(Blog blog) {
+        if (blog == null){
+            return Result.fail("笔记不存在");
+        }
+        // 获取登录用户
+        UserDTO user = UserHolder.getUser();
+        if (user == null){
+            return Result.fail("用户未登录");
+        }
+        Long followUserId = user.getId();
+        blog.setUserId(followUserId);
+        // 保存探店博文
+        boolean flag = save(blog);
+        if (!flag){
+            return Result.fail("新增笔记失败");
+        }
+        //获取笔记id
+        Long blogId = blog.getId();
+        //查询关注当前用户的人
+        List<Follow> follows = followService.lambdaQuery()
+                .eq(Follow::getFollowUserId, followUserId)
+                .list();
+
+        for (Follow follow : follows) {
+            Long userId = follow.getUserId();
+            stringRedisTemplate.opsForZSet()
+                    .add(RedisConstants.FEED_KEY + userId, String.valueOf(blogId), System.currentTimeMillis());
+        }
+
+        // 返回id
+        return Result.ok(blogId);
+    }
+
+    @Override
+    public Result queryBlogOfFollow(Long max, Integer offset) {
+        UserDTO user = UserHolder.getUser();
+        if (user == null){
+            return Result.fail("用户未登录");
+        }
+        Long userId = user.getId();
+        String key = RedisConstants.FEED_KEY+userId;
+        Set<ZSetOperations.TypedTuple<String>> typedTuples = stringRedisTemplate
+                .opsForZSet()
+                .reverseRangeByScoreWithScores(key, 0, max, offset, 5);
+        if (typedTuples == null || typedTuples.isEmpty()){
+            return Result.ok();
+        }
+        List<Long> blogIdList = new ArrayList<>();
+        int os = 1;
+        long minTime = 0;
+        for (ZSetOperations.TypedTuple<String> typedTuple : typedTuples) {
+            Long blogId = Long.valueOf(typedTuple.getValue());
+            blogIdList.add(blogId);
+            long time = typedTuple.getScore().longValue();
+            if (time == minTime) {
+                os++;
+            } else {
+                minTime = time;
+                os = 1;
+            }
+        }
+        os = (minTime == max) ? (os + offset) : os;
+        String blogIdStr = StrUtil.join(",", blogIdList);
+        List<Blog> blogList = this.lambdaQuery()
+                .in(Blog::getId, blogIdList)
+                .last("ORDER BY FIELD(id," + blogIdStr + ")")
+                .list()
+                .stream()
+                .map(blog -> {
+                    queryBlogByUser(blog);
+                    return blog.setIsLike(queryBlogIslike(blog.getId()));
+                }).toList();
+
+        return Result.ok(ScrollResult.builder()
+                .list(blogList)
+                .minTime(minTime)
+                .offset(os)
+                .build()) ;
+
     }
 
     private void queryBlogByUser(Blog blog) {
