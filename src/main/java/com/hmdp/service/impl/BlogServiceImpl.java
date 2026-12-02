@@ -25,7 +25,9 @@ import org.springframework.stereotype.Service;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
+import java.util.function.Function;
 import java.util.stream.Collectors;
 
 /**
@@ -43,7 +45,7 @@ public class BlogServiceImpl extends ServiceImpl<BlogMapper, Blog> implements IB
     private IUserService userService;
     @Resource
     private StringRedisTemplate stringRedisTemplate;
-    private String BLOG_LIKE_PREFIX="blog:like:";
+    private static final String BLOG_LIKE_PREFIX = "blog:like:";
     @Resource
     private IFollowService followService;
 
@@ -56,12 +58,8 @@ public class BlogServiceImpl extends ServiceImpl<BlogMapper, Blog> implements IB
                 .page(new Page<>(current, SystemConstants.MAX_PAGE_SIZE));
         // 获取当前页数据
         List<Blog> records = page.getRecords();
-        // 查询用户
-        records.forEach(blog -> {
-            queryBlogByUser(blog);
-            blog.setIsLike(queryBlogIslike(blog.getId()));
-        });
-        // 查询是否点赞
+        // 批量填充作者信息与当前用户点赞状态（消除 N+1 SQL）
+        enrichBlogs(records);
 
         return Result.ok(records);
     }
@@ -88,6 +86,9 @@ public class BlogServiceImpl extends ServiceImpl<BlogMapper, Blog> implements IB
             return Result.fail("笔记id不存在");
         }
         UserDTO currentUser = UserHolder.getUser();
+        if (currentUser == null) {
+            return Result.fail("用户未登录");
+        }
         Long userId = currentUser.getId();
 
         Double score = stringRedisTemplate.opsForZSet().score(BLOG_LIKE_PREFIX + id, String.valueOf(userId));
@@ -163,11 +164,15 @@ public class BlogServiceImpl extends ServiceImpl<BlogMapper, Blog> implements IB
         List<Follow> follows = followService.lambdaQuery()
                 .eq(Follow::getFollowUserId, followUserId)
                 .list();
+        if (follows == null || follows.isEmpty()) {
+            return Result.ok(blogId);
+        }
 
+        long now = System.currentTimeMillis();
         for (Follow follow : follows) {
             Long userId = follow.getUserId();
             stringRedisTemplate.opsForZSet()
-                    .add(RedisConstants.FEED_KEY + userId, String.valueOf(blogId), System.currentTimeMillis());
+                    .add(RedisConstants.FEED_KEY + userId, String.valueOf(blogId), now);
         }
 
         // 返回id
@@ -207,12 +212,9 @@ public class BlogServiceImpl extends ServiceImpl<BlogMapper, Blog> implements IB
         List<Blog> blogList = this.lambdaQuery()
                 .in(Blog::getId, blogIdList)
                 .last("ORDER BY FIELD(id," + blogIdStr + ")")
-                .list()
-                .stream()
-                .map(blog -> {
-                    queryBlogByUser(blog);
-                    return blog.setIsLike(queryBlogIslike(blog.getId()));
-                }).toList();
+                .list();
+        // 批量填充作者信息与当前用户点赞状态（消除 N+1 SQL）
+        enrichBlogs(blogList);
 
         return Result.ok(ScrollResult.builder()
                 .list(blogList)
@@ -222,9 +224,34 @@ public class BlogServiceImpl extends ServiceImpl<BlogMapper, Blog> implements IB
 
     }
 
+    /**
+     * 批量填充笔记列表的作者信息与当前用户点赞状态，将 N+1 次用户查询合并为 1 次
+     */
+    private void enrichBlogs(List<Blog> blogs) {
+        if (blogs == null || blogs.isEmpty()) {
+            return;
+        }
+        Set<Long> userIds = blogs.stream()
+                .map(Blog::getUserId)
+                .collect(Collectors.toSet());
+        Map<Long, User> userMap = userService.listByIds(userIds).stream()
+                .collect(Collectors.toMap(User::getId, Function.identity(), (a, b) -> a));
+        for (Blog blog : blogs) {
+            User author = userMap.get(blog.getUserId());
+            if (author != null) {
+                blog.setName(author.getNickName());
+                blog.setIcon(author.getIcon());
+            }
+            blog.setIsLike(queryBlogIslike(blog.getId()));
+        }
+    }
+
     private void queryBlogByUser(Blog blog) {
         Long userId = blog.getUserId();
         User user = userService.getById(userId);
+        if (user == null) {
+            return;
+        }
         blog.setName(user.getNickName());
         blog.setIcon(user.getIcon());
     }

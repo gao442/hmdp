@@ -5,6 +5,7 @@ import cn.hutool.core.util.RandomUtil;
 import cn.hutool.core.util.StrUtil;
 import cn.hutool.json.JSONObject;
 import cn.hutool.json.JSONUtil;
+import jakarta.annotation.PreDestroy;
 import jakarta.annotation.Resource;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.data.redis.core.StringRedisTemplate;
@@ -55,6 +56,17 @@ public class CacheClient {
         stringRedisTemplate.opsForValue().set(key, JSONUtil.toJsonStr(redisData));
     }
 
+    private static final int MAX_MUTEX_RETRIES = 50;
+
+    /**
+     * 计算带随机抖动的过期时间（在原时长基础上增加约 10%~20% 随机秒数，防止缓存雪崩）
+     */
+    private long calcTtlWithJitter(Long time, TimeUnit unit) {
+        long baseSeconds = unit.toSeconds(time);
+        long jitter = RandomUtil.randomLong(1, Math.max(2L, baseSeconds / 5 + 1));
+        return baseSeconds + jitter;
+    }
+
     public  <R,ID>R  queryWithPassThrough(ID id,
                                           String keyPrefix,
                                           Class<R> type,
@@ -82,8 +94,8 @@ public class CacheClient {
             stringRedisTemplate.opsForValue().set(key, "", RedisConstants.CACHE_NULL_TTL, TimeUnit.MINUTES);
             return null;
         }
-        // 统一转为秒后增加随机过期时间（5~10 分钟），避免单位变化导致过期时间异常
-        long ttlSeconds = unit.toSeconds(time) + RandomUtil.randomInt(300, 600);
+        // 统一转为秒后增加按比例随机抖动，避免固定长抖动导致短 TTL 失真
+        long ttlSeconds = calcTtlWithJitter(time, unit);
         this.set(key, r, ttlSeconds, TimeUnit.SECONDS);
 
         return r;
@@ -109,16 +121,31 @@ public class CacheClient {
 
         // 单独定义锁 Key，避免与缓存数据 Key 混用导致释放锁时误删业务缓存
         String lockKey = "lock:" + key;
-        boolean flag = tryLock(lockKey);
-
-        if (!flag){
-            try {
-                Thread.sleep(100);
-            } catch (InterruptedException e) {
-                throw new RuntimeException(e);
+        boolean flag = false;
+        for (int i = 0; i < MAX_MUTEX_RETRIES; i++) {
+            flag = tryLock(lockKey);
+            if (flag) {
+                break;
             }
-            return queryWithMutex(id,keyPrefix,type,dbFunction,time,unit);
+            try {
+                Thread.sleep(50);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new RuntimeException("等待互斥锁重建缓存时被中断", e);
+            }
+            // 醒来后先查一次缓存，若已被前序线程重建完成则直接返回
+            String retryJson = stringRedisTemplate.opsForValue().get(key);
+            if (StrUtil.isNotBlank(retryJson)) {
+                return JSONUtil.toBean(retryJson, type);
+            }
+            if (retryJson != null) {
+                return null;
+            }
         }
+        if (!flag) {
+            return null;
+        }
+
         try {
             String lastRJson = stringRedisTemplate.opsForValue().get(key);
             if (StrUtil.isNotBlank(lastRJson)){
@@ -132,10 +159,9 @@ public class CacheClient {
                 stringRedisTemplate.opsForValue().set(key, "", RedisConstants.CACHE_NULL_TTL, TimeUnit.MINUTES);
                 return null;
             }
-            this.set(key,r,time,unit);
+            long ttlSeconds = calcTtlWithJitter(time, unit);
+            this.set(key, r, ttlSeconds, TimeUnit.SECONDS);
             return r;
-        } catch (RuntimeException e) {
-            throw new RuntimeException(e);
         } finally {
             releaseLock(lockKey);
         }
@@ -223,5 +249,13 @@ public class CacheClient {
 
     //开启线程池
     private static final ExecutorService CACHE_REBUILD_EXECUTOR = Executors.newFixedThreadPool(10);
+
+    /**
+     * 容器关闭时优雅停止异步缓存重建线程池
+     */
+    @PreDestroy
+    public void destroy() {
+        CACHE_REBUILD_EXECUTOR.shutdown();
+    }
 
 }

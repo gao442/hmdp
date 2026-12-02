@@ -25,7 +25,6 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
-import java.util.stream.Stream;
 
 /**
  * <p>
@@ -267,7 +266,7 @@ public class ShopServiceImpl extends ServiceImpl<ShopMapper, Shop> implements IS
         int from = (current-1)* SystemConstants.DEFAULT_PAGE_SIZE;
         int end = current * SystemConstants.DEFAULT_PAGE_SIZE;
 
-        String key = "shop:geo:"+typeId;
+        String key = RedisConstants.SHOP_GEO_KEY + typeId;
         GeoResults<RedisGeoCommands.GeoLocation<String>> search = stringRedisTemplate.opsForGeo()
                 .search(key,
                         GeoReference.fromCoordinate(x, y),
@@ -304,7 +303,13 @@ public class ShopServiceImpl extends ServiceImpl<ShopMapper, Shop> implements IS
                 .last("order by field(id," + shopIdStr + ")")
                 .list()
                 .stream()
-                .map(shop -> shop.setDistance(shopDistanceMap.get(shop.getId()).getValue()))
+                .map(shop -> {
+                    Distance distance = shopDistanceMap.get(shop.getId());
+                    if (distance != null) {
+                        shop.setDistance(distance.getValue());
+                    }
+                    return shop;
+                })
                 .toList();
         return Result.ok(shopList);
 

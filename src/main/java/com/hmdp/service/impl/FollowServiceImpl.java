@@ -34,11 +34,18 @@ public class FollowServiceImpl extends ServiceImpl<FollowMapper, Follow> impleme
     @Resource
     private IUserService userService;
 
-    private String PREFIX = "follow_user_id:";
+    private static final String FOLLOW_KEY_PREFIX = "follow_user_id:";
     @Override
     public Result follow(Long followUserId, Boolean isFollow) {
-        Long userId = UserHolder.getUser().getId();
-        if (isFollow){
+        UserDTO currentUser = UserHolder.getUser();
+        if (currentUser == null) {
+            return Result.fail("用户未登录");
+        }
+        Long userId = currentUser.getId();
+        if (userId.equals(followUserId)) {
+            return Result.fail("不能关注自己");
+        }
+        if (Boolean.TRUE.equals(isFollow)){
             Follow follow = new Follow();
             follow.setUserId(userId);
             follow.setFollowUserId(followUserId);
@@ -46,7 +53,7 @@ public class FollowServiceImpl extends ServiceImpl<FollowMapper, Follow> impleme
             boolean flag = this.save(follow);
             if (flag){
                 stringRedisTemplate.opsForSet()
-                        .add(PREFIX+userId,String.valueOf(followUserId));
+                        .add(FOLLOW_KEY_PREFIX + userId, String.valueOf(followUserId));
             }
         }else {
             // 写法 A：LambdaQueryWrapper（推荐，编译期检查字段名）
@@ -55,7 +62,7 @@ public class FollowServiceImpl extends ServiceImpl<FollowMapper, Follow> impleme
                     .eq(Follow::getFollowUserId, followUserId));
 
             if (flag){
-                stringRedisTemplate.opsForSet().remove(PREFIX+userId,String.valueOf(followUserId));
+                stringRedisTemplate.opsForSet().remove(FOLLOW_KEY_PREFIX + userId, String.valueOf(followUserId));
             }
         }
         return Result.ok();
@@ -88,7 +95,7 @@ public class FollowServiceImpl extends ServiceImpl<FollowMapper, Follow> impleme
         }
         Long currentUserId = u.getId();
 
-        Set<String> intersect = stringRedisTemplate.opsForSet().intersect(PREFIX + userId, PREFIX + currentUserId);
+        Set<String> intersect = stringRedisTemplate.opsForSet().intersect(FOLLOW_KEY_PREFIX + userId, FOLLOW_KEY_PREFIX + currentUserId);
         if (intersect == null || intersect.isEmpty()) {
             return Result.ok(Collections.emptyList());
         }

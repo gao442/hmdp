@@ -48,6 +48,8 @@ public class UserServiceImpl extends ServiceImpl<UserMapper, User> implements IU
     @Resource
     private StringRedisTemplate stringRedisTemplate;
 
+    private static final DateTimeFormatter SIGN_SUFFIX_FORMATTER = DateTimeFormatter.ofPattern(":yyyyMM");
+
 
     @Override
     public Result sendCode(String phone, HttpSession session) {
@@ -91,6 +93,9 @@ public class UserServiceImpl extends ServiceImpl<UserMapper, User> implements IU
 
     @Override
     public Result login(LoginFormDTO loginForm, HttpSession session) {
+        if (loginForm == null) {
+            return Result.fail("请求参数不能为空");
+        }
         String phone = loginForm.getPhone();
 
         //校验手机号
@@ -104,6 +109,8 @@ public class UserServiceImpl extends ServiceImpl<UserMapper, User> implements IU
                 !cacheCode.equals(loginForm.getCode())){
             return Result.fail("验证码不正确");
         }
+        // 验证码校验通过后立即销毁，防止有效期内重复使用同一验证码刷登录
+        stringRedisTemplate.delete(RedisConstants.LOGIN_CODE_KEY + phone);
         /*
         前提是你的 UserServiceImpl.java
         继承了 MyBatis-Plus 的 ServiceImpl<UserMapper, User>，它自带了这套方法
@@ -182,7 +189,7 @@ public class UserServiceImpl extends ServiceImpl<UserMapper, User> implements IU
         Long userId = user.getId();
         // 2. 获取当前日期，拼接 BitMap key（格式：sign:<userId>:yyyyMM）
         LocalDateTime now = LocalDateTime.now();
-        String keySuffix = now.format(DateTimeFormatter.ofPattern(":yyyyMM"));
+        String keySuffix = now.format(SIGN_SUFFIX_FORMATTER);
         String key = RedisConstants.USER_SIGN_KEY + userId + keySuffix;
         // 3. 获取今天是本月的第几天（BitMap 下标从 0 开始，需要减 1）
         int dayOfMonth = now.getDayOfMonth();
@@ -204,7 +211,7 @@ public class UserServiceImpl extends ServiceImpl<UserMapper, User> implements IU
         Long userId = user.getId();
         // 2. 拼接当月签到 BitMap key
         LocalDateTime now = LocalDateTime.now();
-        String keySuffix = now.format(DateTimeFormatter.ofPattern(":yyyyMM"));
+        String keySuffix = now.format(SIGN_SUFFIX_FORMATTER);
         String key = RedisConstants.USER_SIGN_KEY + userId + keySuffix;
         int dayOfMonth = now.getDayOfMonth();
         // 3. 获取本月截止今天为止的所有签到记录（BITFIELD key GET u<dayOfMonth> 0），返回一个十进制数

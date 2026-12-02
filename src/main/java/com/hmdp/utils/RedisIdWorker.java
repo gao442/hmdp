@@ -18,6 +18,8 @@ public class RedisIdWorker {
 
     private static final Integer COUNT_BITS = 32;
 
+    private static final DateTimeFormatter DATE_FORMATTER = DateTimeFormatter.ofPattern("yyyy:MM:dd");
+
     //数据库用数字做主键索引比字符串快得多
 
     /*
@@ -34,13 +36,14 @@ public class RedisIdWorker {
 //      //防止序列号溢出：序列号只分配了 32 位（最大约 42.9 亿），
 //      如果永远共用一个 Key，时间久了会超限；每天换一个新 Key，
 //      每天都能重新发 42.9 亿个号
-        String date = now.format(DateTimeFormatter.ofPattern("yyyy:MM:dd"));
+        String date = now.format(DATE_FORMATTER);
         //Redis 执行单条 INCR 命令是单线程原子操作
         Long count = stringRedisTemplate.opsForValue().increment("icr:" + keyPrefix + ":" + date);
+        long serial = count != null ? count : 0L;
 
         //拼接返回
         //通过二进制位运算拼接整数
-        return timeStamp << COUNT_BITS | count;
+        return timeStamp << COUNT_BITS | serial;
     }
 
 /*

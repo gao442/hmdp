@@ -3,6 +3,7 @@ package com.hmdp.service.impl;
 import cn.hutool.core.bean.BeanUtil;
 import com.baomidou.mybatisplus.extension.service.impl.ServiceImpl;
 import com.hmdp.dto.Result;
+import com.hmdp.dto.UserDTO;
 import com.hmdp.entity.VoucherOrder;
 import com.hmdp.mapper.VoucherOrderMapper;
 import com.hmdp.service.ISeckillVoucherService;
@@ -10,17 +11,20 @@ import com.hmdp.service.IVoucherOrderService;
 import com.hmdp.utils.RedisIdWorker;
 import com.hmdp.utils.UserHolder;
 import jakarta.annotation.PostConstruct;
+import jakarta.annotation.PreDestroy;
 import jakarta.annotation.Resource;
 import org.redisson.api.RLock;
 import org.redisson.api.RedissonClient;
-import org.springframework.aop.framework.AopContext;
+import org.springframework.context.ApplicationContext;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.data.redis.connection.stream.*;
+import org.springframework.data.redis.core.RedisCallback;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.Collections;
 import java.util.List;
@@ -50,10 +54,17 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
     private StringRedisTemplate stringRedisTemplate;
     @Resource
     private RedissonClient redissonClient;
+    @Resource
+    private ApplicationContext applicationContext;
+
+    private static final String QUEUE_NAME = "stream.orders";
+    private static final String GROUP_NAME = "g1";
+    private static final String CONSUMER_NAME = "c1";
 
     private static final DefaultRedisScript<Long> SECKILL_SCRIPT;
 
-    private IVoucherOrderService proxy;
+    private volatile IVoucherOrderService proxy;
+    private volatile boolean running = true;
 
     static {
         SECKILL_SCRIPT = new DefaultRedisScript<>();
@@ -66,7 +77,11 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
     //生产环境不推荐直接用 Executors.newSingleThreadExecutor()
     //如果业务不断往里提交大量耗时任务，任务会无限堆积在无界队列里，最终引发 OOM（内存溢出）；
     // 生产中推荐直接手动 new ThreadPoolExecutor(...) 并指定有界队列和拒绝策略
-    private static final ExecutorService SECKILL_ORDER_EXECUTOR = Executors.newSingleThreadExecutor();
+    private static final ExecutorService SECKILL_ORDER_EXECUTOR = Executors.newSingleThreadExecutor(r -> {
+        Thread thread = new Thread(r, "seckill-order-consumer");
+        thread.setDaemon(true);
+        return thread;
+    });
 
 
 
@@ -74,6 +89,57 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
     @PostConstruct
     private void init(){
         SECKILL_ORDER_EXECUTOR.submit(new VoucherOrderHandler());
+    }
+
+    /**
+     * 容器销毁前优雅停止异步消费线程，避免停机期间继续连接 Redis 报错
+     */
+    @PreDestroy
+    public void destroy() {
+        running = false;
+        SECKILL_ORDER_EXECUTOR.shutdownNow();
+    }
+
+    /**
+     * 幂等创建 Stream 与消费者组（若已存在 BUSYGROUP 则直接跳过）
+     */
+    private void initStreamGroup() {
+        try {
+            stringRedisTemplate.execute((RedisCallback<Void>) connection -> {
+                connection.streamCommands().xGroupCreate(
+                        QUEUE_NAME.getBytes(StandardCharsets.UTF_8),
+                        GROUP_NAME,
+                        ReadOffset.from("0"),
+                        true
+                );
+                return null;
+            });
+        } catch (Exception e) {
+            if (!isBusyGroupException(e)) {
+                log.warn("初始化秒杀 Stream 消费组异常: " + e.getMessage());
+            }
+        }
+    }
+
+    private boolean isBusyGroupException(Throwable throwable) {
+        Throwable cur = throwable;
+        while (cur != null) {
+            if (cur.getMessage() != null && cur.getMessage().contains("BUSYGROUP")) {
+                return true;
+            }
+            cur = cur.getCause();
+        }
+        return false;
+    }
+
+    /**
+     * 延迟获取自身 Spring AOP 代理对象，避免应用重启直接消费 Stream 时 proxy 为空
+     */
+    private IVoucherOrderService getProxy() {
+        if (proxy == null) {
+            proxy = applicationContext.getBean(IVoucherOrderService.class);
+        }
+        return proxy;
     }
 
 //    private class VoucherOrderHandler implements Runnable{
@@ -94,14 +160,15 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
 private class VoucherOrderHandler implements Runnable {
     @Override
     public void run() {
-        while (true) {
+        initStreamGroup();
+        while (running && !Thread.currentThread().isInterrupted()) {
             //获取阻塞队列第一个元素，如果没有则一直等待直到元素出现
             try {
 
                 List<MapRecord<String, Object, Object>> records = stringRedisTemplate.opsForStream().read(
-                        Consumer.from("g1", "c1"),
+                        Consumer.from(GROUP_NAME, CONSUMER_NAME),
                         StreamReadOptions.empty().count(1).block(Duration.ofSeconds(2)),
-                        StreamOffset.create("stream.order", ReadOffset.lastConsumed())
+                        StreamOffset.create(QUEUE_NAME, ReadOffset.lastConsumed())
                 );
 
                 //判断是否拿到了数据
@@ -118,12 +185,15 @@ private class VoucherOrderHandler implements Runnable {
 
                 //进行xack确认
                 stringRedisTemplate.opsForStream().acknowledge(
-                        "stream.order",
-                        "g1",
+                        QUEUE_NAME,
+                        GROUP_NAME,
                         recordId
                 );
 
             } catch (Exception e) {
+                if (!running || Thread.currentThread().isInterrupted()) {
+                    break;
+                }
                 log.error("处理订单异常信息", e);
                 handlePendingList();
             }
@@ -132,14 +202,14 @@ private class VoucherOrderHandler implements Runnable {
     }
 
     private void handlePendingList() {
-        while (true) {
+        while (running && !Thread.currentThread().isInterrupted()) {
             //获取阻塞队列第一个元素，如果没有则一直等待直到元素出现
             try {
 
                 List<MapRecord<String, Object, Object>> records = stringRedisTemplate.opsForStream().read(
-                        Consumer.from("g1", "c1"),
+                        Consumer.from(GROUP_NAME, CONSUMER_NAME),
                         StreamReadOptions.empty().count(1),
-                        StreamOffset.create("stream.order", ReadOffset.from("0"))
+                        StreamOffset.create(QUEUE_NAME, ReadOffset.from("0"))
                 );
 
                 //判断是否拿到了数据
@@ -156,12 +226,15 @@ private class VoucherOrderHandler implements Runnable {
 
                 //进行ack确认
                 stringRedisTemplate.opsForStream().acknowledge(
-                        "stream.order",
-                        "g1",
+                        QUEUE_NAME,
+                        GROUP_NAME,
                         recordId
                 );
 
             } catch (Exception e) {
+                if (!running || Thread.currentThread().isInterrupted()) {
+                    break;
+                }
                 log.error("处理pendingList异常信息", e);
                 try {
                     Thread.sleep(20);
@@ -186,7 +259,7 @@ private class VoucherOrderHandler implements Runnable {
         }
 
         try {
-            proxy.createVoucherOrderRedis(voucherOrder);
+            getProxy().createVoucherOrderRedis(voucherOrder);
         } finally {
             lock.unlock();
         }
@@ -224,14 +297,20 @@ private class VoucherOrderHandler implements Runnable {
 //        orderBlockingQueue.add(voucherOrder);
 //
 //        return Result.ok(orderId);
-        Long userId = UserHolder.getUser().getId();
-        proxy = (IVoucherOrderService) AopContext.currentProxy();
+        UserDTO currentUser = UserHolder.getUser();
+        if (currentUser == null) {
+            return Result.fail("用户未登录");
+        }
+        Long userId = currentUser.getId();
         Long orderId = redisIdWorker.nextId("order");
 
         Long flag = stringRedisTemplate.execute(
                 SECKILL_SCRIPT,
                 Collections.emptyList(),
                 voucherId.toString(), userId.toString(), String.valueOf(orderId));
+        if (flag == null) {
+            return Result.fail("秒杀执行异常");
+        }
 
         int ret = flag.intValue();
         if (ret != 0) {
